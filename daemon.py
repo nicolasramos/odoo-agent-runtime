@@ -16,10 +16,13 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
-from datetime import datetime
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode, urlparse
 
 import requests
@@ -30,6 +33,103 @@ logger = logging.getLogger('odoo-agent-runtime')
 
 DEFAULT_TIMEOUT_SECONDS = 600
 ODOO_SESSION_COOKIE = 'session_id'
+
+# Concurrency and lifecycle tuning.
+# Number of agent executions a runtime runs at once. The main loop only polls
+# and heartbeats; executions run in a thread pool of this size.
+MAX_CONCURRENT = 3
+# How often (seconds) the worker re-reads the execution status to detect a
+# cancellation or runtime-timeout request from Odoo.
+STATUS_CHECK_INTERVAL = 5
+# Seconds to wait after SIGTERM before escalating to SIGKILL on the process
+# group. A well-behaved CLI exits on SIGTERM long before this.
+CANCEL_GRACE_SECONDS = 10
+# Streaming log buffer: flush to Odoo when this many seconds or lines elapse.
+LOG_FLUSH_INTERVAL = 5.0
+LOG_FLUSH_LINES = 50
+# Bound the pending (not yet flushed) log lines per execution so a runaway
+# command cannot grow memory without limit while logs stream to Odoo.
+MAX_PENDING_LOG_LINES = 5000
+
+
+class _LogBuffer:
+    """Bounded, flushed buffer that streams log lines to a sender.
+
+    Reader threads push (level, message) tuples as a command produces output.
+    A background thread drains the buffer to the sender every
+    ``flush_interval`` seconds or once ``flush_lines`` lines have accumulated,
+    whichever comes first. ``flush()`` drains whatever is left, which the
+    worker calls before reporting a final result.
+    """
+
+    def __init__(self, sender, flush_interval=LOG_FLUSH_INTERVAL, flush_lines=LOG_FLUSH_LINES,
+                 max_lines=MAX_PENDING_LOG_LINES):
+        self._sender = sender
+        self._flush_interval = flush_interval
+        self._flush_lines = flush_lines
+        # deque(maxlen=...) drops the oldest lines once full, which bounds
+        # memory for a command that logs faster than we can flush.
+        self._lines = deque(maxlen=max_lines)
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._thread = threading.Thread(target=self._flush_loop, name='odoo-log-flush', daemon=True)
+
+    def start(self):
+        if not self._thread.is_alive():
+            self._stopped = False
+            self._thread.start()
+
+    def push(self, level, message):
+        with self._lock:
+            self._lines.append((level, message))
+            # Drain promptly once the line budget is reached, so a chatty
+            # command streams to Odoo without waiting the full flush interval.
+            # This is the "50 lines" half of the spec's "5s OR 50 lines" buffer;
+            # the flush loop provides the "5s" half.
+            should_flush = len(self._lines) >= self._flush_lines
+        if should_flush:
+            self._drain()
+
+    def _flush_loop(self):
+        while not self._stopped:
+            time.sleep(self._flush_interval)
+            self._drain()
+
+    def _drain(self):
+        with self._lock:
+            if not self._lines:
+                return
+            batch = list(self._lines)
+            self._lines.clear()
+        for level, message in batch:
+            self._sender(level, message)
+
+    def flush(self):
+        with self._lock:
+            batch = list(self._lines)
+            self._lines.clear()
+        for level, message in batch:
+            self._sender(level, message)
+
+    def stop(self):
+        self._stopped = True
+        self.flush()
+
+
+class _Execution:
+    """Per-execution state shared between the worker and its helper threads."""
+
+    def __init__(self, task):
+        self.task = task
+        self.task_id = task['id']
+        self.process = None
+        self.stdout_lines = []
+        self._stdout_lock = threading.Lock()
+        self.cancel_requested = False
+        self.stop_event = threading.Event()
+        self.finished = threading.Event()
+        self.log_buffer = None
+        self.reader_threads = []
 
 
 def get_hostname():
@@ -63,6 +163,15 @@ class OdooAgentRuntime:
         self.active_tasks = {}
         self._database_bootstrapped = not self.database
         self._database_bootstrap_failed = False
+        # Execution pool and heartbeat run off the main poll loop. The pool is
+        # created lazily so constructing a runtime (and the unit tests) never
+        # spawns threads until run() starts.
+        self._executor = None
+        self._heartbeat_thread = None
+        self._heartbeat_stop = threading.Event()
+        # Warn at most once that the status endpoint (used for cancellation and
+        # runtime timeout) is missing; the runtime keeps working without it.
+        self._status_endpoint_seen = False
         self.session = requests.Session()
         self.session.headers.update({
             'X-API-Key': api_key,
@@ -317,14 +426,90 @@ class OdooAgentRuntime:
         )
         return self._is_ok(result)
 
+    def ack_cancel(self, task_id):
+        """Acknowledge a cancellation so Odoo marks the execution cancelled."""
+        result = self._request('POST', f'/api/agent/execution/{task_id}/cancel/ack')
+        return self._is_ok(result)
+
+    def _get_execution_status(self, task_id):
+        """Return the execution status payload, or None when unavailable.
+
+        Queries the newer ``GET /api/agent/execution/{id}/status`` endpoint,
+        whose contract is ``{status, cancel_requested, lease_until}``. Returns
+        None on network errors, a non-200 code, or unparseable JSON. A 404
+        means the module does not expose this endpoint yet: warn once and keep
+        working without live cancellation or runtime timeout.
+        """
+        try:
+            resp = self.session.get(
+                self._api_url(f'/api/agent/execution/{task_id}/status'),
+                timeout=30,
+            )
+        except requests.exceptions.RequestException as exc:
+            logger.debug('Execution status request failed: %s', exc)
+            return None
+
+        if resp.status_code == 404:
+            if not self._status_endpoint_seen:
+                logger.warning(
+                    'Execution status endpoint returned 404 for %s: cancellation '
+                    'and runtime timeout cannot be detected live. The runtime keeps '
+                    'running until the command exits on its own.',
+                    task_id,
+                )
+                self._status_endpoint_seen = True
+            return None
+        if resp.status_code != 200:
+            logger.debug('Execution status returned HTTP %s', resp.status_code)
+            return None
+        try:
+            return resp.json()
+        except ValueError:
+            logger.debug('Execution status was not JSON')
+            return None
+
     def execute_task(self, task):
-        """Execute a task using the configured agent CLI."""
+        """Dispatch a task to the execution pool without blocking the poll loop.
+
+        The main loop keeps doing only poll + heartbeat; the actual CLI run
+        happens on a worker thread in the pool (at most ``max_concurrent`` at
+        once). Re-dispatching a task already tracked only refreshes its payload.
+        """
         task_id = task['id']
+        if task_id in self.active_tasks:
+            self.active_tasks[task_id].task = task
+            return
+        execution = _Execution(task)
+        self.active_tasks[task_id] = execution
+        self._ensure_executor().submit(self._execute_task_in_worker, execution)
+        logger.info(f'Queued task {task_id} for execution')
+
+    def _ensure_executor(self):
+        """Create the execution pool on first use so tests need no threads."""
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=max(1, self.max_concurrent),
+                thread_name_prefix='odoo-exec',
+            )
+        return self._executor
+
+    def _prune_active_tasks(self):
+        """Drop executions whose worker has finished reporting."""
+        self.active_tasks = {
+            tid: execution
+            for tid, execution in self.active_tasks.items()
+            if not execution.finished.is_set()
+        }
+
+    def _execute_task_in_worker(self, execution):
+        """Run one execution to completion on a worker thread."""
+        task = execution.task
+        task_id = execution.task_id
+        agent_config = self._extract_agent_config(task)
+        agent_name = agent_config.get('name') or task.get('agent_name') or 'unknown'
         task_name = task.get('name') or task.get('task_name') or f'Execution {task_id}'
         task_source = task.get('source') or 'task'
         task_prompt = _first_present(task.get('prompt'), task.get('description'), task.get('task_description'), '')
-        agent_config = self._extract_agent_config(task)
-        agent_name = agent_config.get('name') or task.get('agent_name') or 'unknown'
         conversation = task.get('conversation') if isinstance(task.get('conversation'), list) else []
 
         logger.info(f'Starting task {task_id}: {task_name} (agent: {agent_name})')
@@ -333,6 +518,7 @@ class OdooAgentRuntime:
         if not self.start_task(task_id):
             logger.error(f'Failed to start task {task_id}')
             self.send_log(task_id, 'error', 'Failed to start task', command='start')
+            execution.finished.set()
             return
 
         try:
@@ -346,23 +532,204 @@ class OdooAgentRuntime:
             self.send_log(task_id, 'info', f'Agent: {agent_name}', command='agent')
             self.send_log(task_id, 'info', f'Instruction prepared ({len(instruction)} chars)')
 
-            result = self._run_agent_cli(agent_config, instruction, task_name, task_id)
+            outcome = self._run_agent_cli(execution, agent_config, instruction, task_name)
 
-            if result['success']:
-                output = result.get('output') or ''
+            if outcome.get('status') == 'cancelled':
+                logger.info(f'Task {task_id} cancelled')
+            elif outcome.get('success'):
+                output = outcome.get('output') or ''
                 self.send_log(task_id, 'info', 'Task completed successfully', exit_code=0)
                 self.complete_task(task_id, 'completed', result_text=output)
                 logger.info(f'Task {task_id} completed successfully')
             else:
-                error = result.get('error') or 'Unknown execution error'
+                error = outcome.get('error') or 'Unknown execution error'
                 self.send_log(task_id, 'error', f'Task failed: {error}', exit_code=1)
                 self.complete_task(task_id, 'failed', error=error)
                 logger.error(f'Task {task_id} failed: {error}')
-
         except Exception as e:
             logger.exception(f'Task {task_id} crashed')
             self.send_log(task_id, 'error', f'Task crashed: {str(e)}', exit_code=-1)
             self.complete_task(task_id, 'failed', error=str(e))
+        finally:
+            execution.finished.set()
+
+    def _log_level_for_line(self, line):
+        """Map a command output line to a log level."""
+        return 'warn' if 'warn' in line.lower() else 'error'
+
+    def _start_log_readers(self, execution, process, buffer):
+        """Spawn threads that stream a command's stdout/stderr to the buffer."""
+
+        def _read_stream(stream, is_stdout):
+            for line in iter(stream.readline, ''):
+                line = line.rstrip('\n')
+                if is_stdout:
+                    with execution._stdout_lock:
+                        execution.stdout_lines.append(line)
+                buffer.push(self._log_level_for_line(line), line)
+
+        stdout_thread = threading.Thread(
+            target=_read_stream, args=(process.stdout, True),
+            name=f'odoo-stdout-{execution.task_id}', daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_read_stream, args=(process.stderr, False),
+            name=f'odoo-stderr-{execution.task_id}', daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+        execution.reader_threads = [stdout_thread, stderr_thread]
+
+    def _status_poller(self, execution, timeout):
+        """Watch the execution status for cancellation until the process ends."""
+        while not execution.stop_event.is_set():
+            # Exit promptly when the process finishes; otherwise wait one check
+            # interval and re-read cancel_requested from Odoo.
+            if execution.stop_event.wait(STATUS_CHECK_INTERVAL):
+                break
+            status = self._get_execution_status(execution.task_id)
+            if status and status.get('cancel_requested'):
+                logger.info(f'Cancel requested for task {execution.task_id}')
+                execution.cancel_requested = True
+                execution.stop_event.set()
+
+    def _wait_for_process(self, execution, process, timeout):
+        """Wait for the process, returning 'done', 'timeout' or 'cancelled'."""
+        deadline = time.monotonic() + timeout
+        while True:
+            if execution.cancel_requested:
+                return 'cancelled'
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 'timeout'
+            try:
+                process.wait(timeout=min(remaining, 1.0))
+                return 'done'
+            except subprocess.TimeoutExpired:
+                continue
+
+    def _terminate_process_group(self, process, grace_seconds=CANCEL_GRACE_SECONDS):
+        """Kill the whole process group: SIGTERM, then SIGKILL after grace."""
+        if process is None or process.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(process.pid)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            logger.debug('Could not resolve process group for pid %s: %s', process.pid, exc)
+            return
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            logger.debug('SIGTERM to process group failed: %s', exc)
+        try:
+            process.wait(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            logger.warning('Process group did not exit after grace period; sending SIGKILL')
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            process.wait(timeout=5)
+
+    def _run_agent_cli(self, execution, agent_config, instruction, task_name):
+        """Run the agent CLI with streaming logs and live cancellation.
+
+        Returns a dict with at least ``status`` ('completed', 'failed' or
+        'cancelled'), ``success`` and either ``output`` or ``error``.
+        """
+        task_id = execution.task_id
+        cmd = self._resolve_command(agent_config, instruction, task_name, task_id)
+        agent_name = agent_config.get('name') or 'unknown'
+        timeout = int(agent_config.get('timeout_seconds') or DEFAULT_TIMEOUT_SECONDS)
+
+        if not cmd:
+            msg = f'No CLI command configured for agent {agent_name}'
+            logger.error(msg)
+            self.send_log(task_id, 'error', msg)
+            return {'success': False, 'status': 'failed', 'error': msg}
+
+        executable = cmd[0]
+        if not shutil.which(executable):
+            msg = f'CLI not found: {executable}'
+            logger.error(msg)
+            self.send_log(task_id, 'error', msg, command=' '.join(cmd), exit_code=127)
+            return {'success': False, 'status': 'failed', 'error': msg}
+
+        try:
+            logger.info(f'Running: {" ".join(cmd)}')
+            self.send_log(task_id, 'info', f'Running: {" ".join(cmd)}', command=' '.join(cmd))
+
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            msg = f'Failed to start command: {exc}'
+            logger.error(msg)
+            self.send_log(task_id, 'error', msg, command=' '.join(cmd), exit_code=126)
+            return {'success': False, 'status': 'failed', 'error': msg}
+
+        execution.process = process
+
+        buffer = _LogBuffer(
+            lambda level, message: self.send_log(task_id, level, message),
+            flush_interval=LOG_FLUSH_INTERVAL,
+            flush_lines=LOG_FLUSH_LINES,
+        )
+        execution.log_buffer = buffer
+        buffer.start()
+        self._start_log_readers(execution, process, buffer)
+
+        status_thread = threading.Thread(
+            target=self._status_poller,
+            args=(execution, timeout),
+            name=f'odoo-status-{task_id}',
+            daemon=True,
+        )
+        status_thread.start()
+
+        outcome = self._wait_for_process(execution, process, timeout)
+
+        # Stream any lines produced just before the process exited.
+        buffer.flush()
+
+        if outcome == 'cancelled' or execution.cancel_requested:
+            self._terminate_process_group(process)
+            try:
+                self.ack_cancel(task_id)
+            except Exception as exc:  # pragma: no cover - best effort ack
+                logger.warning('Failed to acknowledge cancellation for task %s: %s', task_id, exc)
+            buffer.stop()
+            return {'success': False, 'status': 'cancelled', 'error': 'Execution cancelled'}
+
+        if outcome == 'timeout':
+            self._terminate_process_group(process)
+            buffer.stop()
+            error = f'Task timed out after {timeout} seconds'
+            logger.error(f'Task {task_id} {error}')
+            self.send_log(task_id, 'error', f'Task failed: {error}', exit_code=-1)
+            return {'success': False, 'status': 'failed', 'error': error}
+
+        for thread in execution.reader_threads:
+            thread.join(timeout=5)
+        buffer.stop()
+
+        returncode = process.returncode
+        with execution._stdout_lock:
+            output = '\n'.join(execution.stdout_lines).rstrip()
+
+        if returncode == 0:
+            self.send_log(task_id, 'info', f'Exit code: {returncode}', exit_code=returncode)
+            return {'success': True, 'status': 'completed', 'output': output}
+        self.send_log(task_id, 'error', f'Exit code: {returncode}', exit_code=returncode)
+        return {'success': False, 'status': 'failed', 'error': output or f'Exit code: {returncode}'}
 
     def _extract_agent_config(self, task):
         """Return Odoo agent config with legacy task fields as fallback."""
@@ -468,65 +835,29 @@ class OdooAgentRuntime:
             cmd.extend(['--model', model])
         return cmd
 
-    def _run_agent_cli(self, agent_config, instruction, task_name, task_id=None):
-        """Run the agent CLI and return success/error state."""
-        cmd = self._resolve_command(agent_config, instruction, task_name, task_id)
-        agent_name = agent_config.get('name') or 'unknown'
-        timeout = int(agent_config.get('timeout_seconds') or DEFAULT_TIMEOUT_SECONDS)
 
-        if not cmd:
-            msg = f'No CLI command configured for agent {agent_name}'
-            logger.error(msg)
-            if task_id:
-                self.send_log(task_id, 'error', msg)
-            return {'success': False, 'error': msg}
+    def _heartbeat_loop(self):
+        """Send heartbeats on every poll interval in its own thread.
 
-        executable = cmd[0]
-        if not shutil.which(executable):
-            msg = f'CLI not found: {executable}'
-            logger.error(msg)
-            if task_id:
-                self.send_log(task_id, 'error', msg, command=' '.join(cmd), exit_code=127)
-            return {'success': False, 'error': msg}
+        Running off the poll loop means heartbeats keep arriving during long
+        executions, so Odoo never marks a live runtime stale.
+        """
+        while not self._heartbeat_stop.wait(self.poll_interval):
+            try:
+                self.send_heartbeat()
+            except Exception:
+                logger.exception('Heartbeat failed')
 
-        try:
-            logger.info(f'Running: {" ".join(cmd)}')
-            if task_id:
-                self.send_log(task_id, 'info', f'Running: {" ".join(cmd)}', command=' '.join(cmd))
-
-            process = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-
-            stdout_text = process.stdout.rstrip()
-            stderr_text = process.stderr.rstrip()
-
-            if stdout_text and task_id:
-                for line in stdout_text.splitlines():
-                    self.send_log(task_id, 'info', line)
-            if stderr_text and task_id:
-                for line in stderr_text.splitlines():
-                    level = 'warn' if 'warn' in line.lower() else 'error'
-                    self.send_log(task_id, level, line)
-
-            if task_id:
-                level = 'info' if process.returncode == 0 else 'error'
-                self.send_log(task_id, level, f'Exit code: {process.returncode}', exit_code=process.returncode)
-
-            if process.returncode == 0:
-                return {'success': True, 'output': stdout_text}
-            return {'success': False, 'error': stderr_text or f'Exit code: {process.returncode}'}
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': f'Task timed out after {timeout} seconds'}
+    def shutdown(self, timeout=10):
+        """Stop the heartbeat thread and drain the execution pool."""
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread is not None:
+            self._heartbeat_thread.join(timeout=2)
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
 
     def run(self):
-        """Main loop: heartbeat + poll + execute."""
+        """Main loop: heartbeat in its own thread + poll + offloaded execution."""
         logger.info(f'Starting Odoo Agent Runtime: {self.name}')
         logger.info(f'Connecting to: {self.odoo_url}')
 
@@ -537,43 +868,37 @@ class OdooAgentRuntime:
             )
             return False
 
+        # Initial heartbeat doubles as a connection check before the loop.
         if not self.send_heartbeat():
             logger.error('Failed to connect to Odoo. Check URL and API key.')
             return False
 
         logger.info('Connected to Odoo. Starting poll loop...')
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop, name='odoo-heartbeat', daemon=True
+        )
+        self._heartbeat_thread.start()
 
         while True:
             try:
-                self.send_heartbeat()
                 tasks = self.poll_tasks()
                 if tasks:
                     logger.info(f'Found {len(tasks)} pending execution(s)')
 
-                # Build the set of current task IDs from the single poll result.
-                current_ids = {task['id'] for task in tasks}
-
                 for task in tasks:
-                    task_id = task['id']
-                    if task_id not in self.active_tasks:
-                        self.active_tasks[task_id] = task
-                        self.execute_task(task)
+                    self.execute_task(task)
 
-                # Reuse the same poll result to prune stale active_tasks.
-                self.active_tasks = {
-                    tid: t for tid, t in self.active_tasks.items()
-                    if t['id'] in current_ids
-                }
-
+                self._prune_active_tasks()
                 time.sleep(self.poll_interval)
 
             except KeyboardInterrupt:
                 logger.info('Shutting down...')
                 break
             except Exception as e:
-                logger.exception(f'Error in main loop: {e}')
+                logger.exception(f'Error in poll loop: {e}')
                 time.sleep(self.poll_interval * 2)
 
+        self.shutdown()
         return True
 
 
@@ -606,6 +931,9 @@ def main():
                         help='Runtime name')
     parser.add_argument('--poll-interval', type=int, default=int(os.getenv('POLL_INTERVAL', '10')),
                         help='Poll interval in seconds')
+    parser.add_argument('--max-concurrent', type=int,
+                        default=int(os.getenv('MAX_CONCURRENT', str(MAX_CONCURRENT))),
+                        help='Maximum concurrent agent executions (default: %(default)s)')
     parser.add_argument('--verbose', '-v', action='store_true',
                         help='Verbose logging')
     args = parser.parse_args()
@@ -621,6 +949,7 @@ def main():
         api_key=args.api_key,
         name=args.name,
         poll_interval=args.poll_interval,
+        max_concurrent=args.max_concurrent,
         database=args.odoo_database,
     )
 

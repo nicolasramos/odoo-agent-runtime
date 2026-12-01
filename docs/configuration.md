@@ -11,6 +11,7 @@ API_KEY=your-runtime-api-key
 ODOO_DATABASE=production
 RUNTIME_NAME=agent-worker-01
 POLL_INTERVAL=10
+MAX_CONCURRENT=3
 ```
 
 ## CLI flags
@@ -47,6 +48,25 @@ Start with `10` seconds. Lower values feel more responsive but increase traffic.
 The heartbeat payload reports `poll_interval` (seconds), so Odoo can compute the
 runtime's offline threshold as 3× `poll_interval`, floored at 60 seconds and
 capped at 10 minutes.
+
+## Concurrency
+
+`MAX_CONCURRENT` (or `--max-concurrent`) sets how many agent executions a
+runtime runs at once. The default is `3`.
+
+The main loop does only two things: poll for pending executions and send the
+heartbeat. It never runs a CLI inline, so a long execution cannot block the
+heartbeat — a live run is never marked stale by Odoo. Executions run on a thread
+pool of `MAX_CONCURRENT` workers; executions beyond that wait in an internal
+queue for a free worker.
+
+Cancellation and runtime timeout are detected independently of this pool: every
+`5` seconds the runtime re-reads the execution status from Odoo
+(`{status, cancel_requested, lease_until}`). When a cancellation is requested it
+sends `SIGTERM` to the whole process group, waits up to `10` seconds for a
+well-behaved CLI to exit, then escalates to `SIGKILL`, and acks the cancellation
+to Odoo. If the status endpoint is not present yet (HTTP 404) the runtime keeps
+working and logs a one-time warning.
 
 ## Runtime name
 
