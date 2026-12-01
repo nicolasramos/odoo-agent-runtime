@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from daemon import OdooAgentRuntime, get_device_info, get_hostname
+from daemon import OdooAgentRuntime, _Execution, get_device_info, get_hostname
 
 
 class RecordingRuntime(OdooAgentRuntime):
@@ -136,11 +136,16 @@ def main():
     assert recorder.start_task(51) is True
     assert recorder.calls[-1][1] == '/api/agent/task/51/start'
 
+    missing_task = {
+        'id': 99,
+        'name': 'Missing CLI',
+        'agent': {'name': 'Missing', 'cli_command': 'definitely-missing-runtime-cli'},
+    }
     missing = runtime._run_agent_cli(
-        {'name': 'Missing', 'cli_command': 'definitely-missing-runtime-cli'},
+        _Execution(missing_task),
+        runtime._extract_agent_config(missing_task),
         'hello',
         'Smoke task',
-        None,
     )
     assert missing['success'] is False
     assert 'CLI not found' in missing['error']

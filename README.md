@@ -85,6 +85,9 @@ The runtime reads `.env` and accepts CLI flags.
 | `API_KEY` | `--api-key` | Yes | empty | Runtime API key generated in Odoo. |
 | `RUNTIME_NAME` | `--name` | No | host name | Display name shown in Odoo. |
 | `POLL_INTERVAL` | `--poll-interval` | No | `10` | Seconds between polling cycles. Reported in the heartbeat payload so Odoo can compute the offline threshold. |
+| `MAX_CONCURRENT` | `--max-concurrent` | No | `3` | Maximum agent executions run at once. The main loop keeps doing only poll + heartbeat; executions run on a thread pool of this size.
+
+Concurrency: the main loop polls and heartbeats on their own, so executions never block the heartbeat. With `MAX_CONCURRENT` worker threads a runtime runs at most that many executions at once; extra queued executions wait for a free worker. A live run is never marked stale by the heartbeat, and a cancellation requested from Odoo is picked up within `MAX_CONCURRENT`-independent status checks.
 
 Example:
 
