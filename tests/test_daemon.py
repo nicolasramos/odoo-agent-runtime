@@ -1,5 +1,8 @@
+import glob
+import json
 import os
 import tempfile
+import time
 import unittest
 from http.cookiejar import Cookie
 from unittest.mock import MagicMock
@@ -308,6 +311,240 @@ class DotenvTests(unittest.TestCase):
                 os.environ.pop('RUNTIME_SECRET', None)
             else:
                 os.environ['RUNTIME_SECRET'] = old_value
+
+
+class ExtractAgentConfigTests(unittest.TestCase):
+
+    def setUp(self):
+        self.runtime = OdooAgentRuntime(
+            odoo_url='https://odoo.example.com', api_key='k', name='r',
+        )
+
+    def test_the_full_agent_payload_survives_under_its_own_key(self):
+        # odoo.agent.to_runtime_config() carries more than the few fields this
+        # method picks out by name -- fields added by any installed module
+        # (workspace_enabled, repositories, social_networks...) that this
+        # method has no way to anticipate. A CLI reading {agent_config_file}
+        # needs all of it, not just the handful of named keys below.
+        task = {
+            'agent': {
+                'name': 'Writer',
+                'engine': 'claude',
+                'cli_command': 'invitu-agent-engine --config-file {agent_config_file}',
+                'timeout_seconds': 1200,
+                'model': 'opus',
+                'instructions': 'Be helpful.',
+                'skills': [{'id': 1, 'name': 'Writing'}],
+                'mcp_servers': [{'id': 1, 'name': 'odoo'}],
+                'workspace_enabled': True,
+                'repositories': [{'name': 'odoo-addons', 'url': 'git@example.com:x.git'}],
+            },
+        }
+
+        agent_config = self.runtime._extract_agent_config(task)
+
+        self.assertEqual(agent_config['name'], 'Writer')  # named keys: unchanged
+        self.assertEqual(agent_config['agent'], task['agent'])  # full payload: new
+        self.assertTrue(agent_config['agent']['workspace_enabled'])
+        self.assertEqual(agent_config['agent']['repositories'], task['agent']['repositories'])
+
+    def test_named_keys_still_fall_back_to_legacy_task_fields(self):
+        # Backward compatibility: older Odoo versions without an 'agent' dict
+        # at all must still resolve the named keys from the legacy top-level
+        # task fields, same as before this change.
+        task = {'agent_name': 'Legacy', 'cli_command': 'opencode run {instruction}'}
+
+        agent_config = self.runtime._extract_agent_config(task)
+
+        self.assertEqual(agent_config['name'], 'Legacy')
+        self.assertEqual(agent_config['cli_command'], 'opencode run {instruction}')
+        self.assertEqual(agent_config['agent'], {})
+
+
+class AgentConfigFilePlaceholderTests(unittest.TestCase):
+    """{agent_config_file}: only materialized, and only cleaned up, when used."""
+
+    def setUp(self):
+        self.runtime = OdooAgentRuntime(
+            odoo_url='https://odoo.example.com', api_key='k', name='r',
+        )
+        self.agent_config = {
+            'name': 'Writer',
+            'cli_command': 'invitu-agent-engine --execution-id {task_id} '
+                           '--config-file {agent_config_file}',
+            'instructions': 'Be helpful.',
+            'skills': [{'id': 1, 'name': 'Writing', 'category': 'development'}],
+            'mcp_servers': [{'id': 1, 'name': 'odoo', 'transport': 'http'}],
+        }
+
+    def test_placeholder_is_replaced_with_a_real_file_path(self):
+        cmd, config_file_path = self.runtime._resolve_command(
+            self.agent_config, instruction='ignored', task_name='Task', task_id=42,
+        )
+        self.addCleanup(os.remove, config_file_path)
+        self.assertIsNotNone(config_file_path)
+        self.assertTrue(os.path.isfile(config_file_path))
+        self.assertNotIn('{agent_config_file}', cmd)
+        self.assertIn(config_file_path, cmd)
+
+    def test_file_content_is_the_full_structured_agent_config(self):
+        _, config_file_path = self.runtime._resolve_command(
+            self.agent_config, instruction='ignored', task_name='Task', task_id=42,
+        )
+        self.addCleanup(os.remove, config_file_path)
+        with open(config_file_path) as handle:
+            written = json.load(handle)
+        self.assertEqual(written, self.agent_config)
+
+    def test_no_file_is_written_when_the_placeholder_is_not_used(self):
+        agent_config = dict(self.agent_config, cli_command='claude --print {instruction}')
+        cmd, config_file_path = self.runtime._resolve_command(
+            agent_config, instruction='Do the thing', task_name='Task', task_id=42,
+        )
+        self.assertIsNone(config_file_path)
+        self.assertEqual(cmd, ['claude', '--print', 'Do the thing'])
+
+    def test_run_agent_cli_deletes_the_config_file_after_a_successful_run(self):
+        captured = {}
+        original_resolve = self.runtime._resolve_command
+
+        def _spying_resolve(*args, **kwargs):
+            cmd, config_file_path = original_resolve(*args, **kwargs)
+            captured['path'] = config_file_path
+            return cmd, config_file_path
+
+        self.runtime._resolve_command = _spying_resolve
+        self.agent_config['cli_command'] = (
+            f'{os.sys.executable} -c "import sys; sys.exit(0)" {{agent_config_file}}'
+        )
+
+        result = self.runtime._run_agent_cli(
+            self.agent_config, instruction='ignored', task_name='Task', task_id=None,
+        )
+
+        self.assertTrue(result['success'])
+        self.assertIsNotNone(captured['path'])
+        self.assertFalse(os.path.isfile(captured['path']))
+
+    def test_run_agent_cli_deletes_the_config_file_even_when_the_command_fails(self):
+        captured = {}
+
+        original_resolve = self.runtime._resolve_command
+
+        def _spying_resolve(*args, **kwargs):
+            cmd, config_file_path = original_resolve(*args, **kwargs)
+            captured['path'] = config_file_path
+            return cmd, config_file_path
+
+        self.runtime._resolve_command = _spying_resolve
+        self.agent_config['cli_command'] = (
+            f'{os.sys.executable} -c "import sys; sys.exit(1)" {{agent_config_file}}'
+        )
+
+        result = self.runtime._run_agent_cli(
+            self.agent_config, instruction='ignored', task_name='Task', task_id=None,
+        )
+
+        self.assertFalse(result['success'])
+        self.assertIsNotNone(captured['path'])
+        self.assertFalse(os.path.isfile(captured['path']))
+
+    def test_file_permissions_are_owner_only(self):
+        import stat
+
+        _, config_file_path = self.runtime._resolve_command(
+            self.agent_config, instruction='ignored', task_name='Task', task_id=42,
+        )
+        try:
+            mode = stat.S_IMODE(os.stat(config_file_path).st_mode)
+            self.assertEqual(mode, 0o600)
+        finally:
+            os.remove(config_file_path)
+
+    def test_a_malformed_cli_command_never_writes_a_file_at_all(self):
+        # shlex.split on unbalanced quotes raises ValueError. It must do so
+        # before {agent_config_file} is ever written -- a command that was
+        # never going to run should never leave a file to clean up.
+        self.agent_config['cli_command'] = 'invitu-agent-engine --config-file "{agent_config_file}'
+        pattern = os.path.join(tempfile.gettempdir(), f'{daemon.AGENT_CONFIG_FILE_PREFIX}*.json')
+        before = set(glob.glob(pattern))
+
+        with self.assertRaises(ValueError):
+            self.runtime._resolve_command(
+                self.agent_config, instruction='ignored', task_name='Task', task_id=42,
+            )
+
+        after = set(glob.glob(pattern))
+        self.assertEqual(after - before, set())
+
+    def test_run_agent_cli_propagates_a_resolve_command_failure_without_a_nameerror(self):
+        # _resolve_command is called from inside _run_agent_cli's own
+        # try/finally (not before it), with config_file_path pre-initialized
+        # to None: if _resolve_command raises before ever assigning it (the
+        # only case today -- shlex.split fails before any file is written),
+        # the finally block still runs safely instead of raising its own
+        # NameError on top of the original exception.
+        self.agent_config['cli_command'] = 'invitu-agent-engine --config-file "{agent_config_file}'
+        with self.assertRaises(ValueError):
+            self.runtime._run_agent_cli(
+                self.agent_config, instruction='ignored', task_name='Task', task_id=None,
+            )
+
+    def test_a_failed_write_does_not_leave_a_partial_file_behind(self):
+        from unittest.mock import patch
+
+        pattern = os.path.join(tempfile.gettempdir(), f'{daemon.AGENT_CONFIG_FILE_PREFIX}*.json')
+        before = set(glob.glob(pattern))
+
+        with patch('daemon.json.dump', side_effect=ValueError('not serializable')):
+            with self.assertRaises(ValueError):
+                self.runtime._write_agent_config_file(self.agent_config)
+
+        after = set(glob.glob(pattern))
+        self.assertEqual(after - before, set())
+
+
+class StaleAgentConfigFileSweepTests(unittest.TestCase):
+
+    def setUp(self):
+        self.runtime = OdooAgentRuntime(
+            odoo_url='https://odoo.example.com', api_key='k', name='r',
+        )
+
+    def _make_file(self, age_seconds):
+        handle = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.json', prefix=daemon.AGENT_CONFIG_FILE_PREFIX, delete=False,
+        )
+        handle.write('{}')
+        handle.close()
+        old_time = time.time() - age_seconds
+        os.utime(handle.name, (old_time, old_time))
+        return handle.name
+
+    def test_an_old_leftover_file_is_removed(self):
+        path = self._make_file(age_seconds=daemon.AGENT_CONFIG_FILE_MAX_AGE_SECONDS + 60)
+        self.runtime._sweep_stale_agent_config_files()
+        self.assertFalse(os.path.isfile(path))
+
+    def test_a_fresh_file_is_left_alone(self):
+        path = self._make_file(age_seconds=5)
+        try:
+            self.runtime._sweep_stale_agent_config_files()
+            self.assertTrue(os.path.isfile(path))
+        finally:
+            os.remove(path)
+
+    def test_a_file_not_matching_the_prefix_is_never_touched(self):
+        handle = tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False)
+        handle.write('{}')
+        handle.close()
+        old_time = time.time() - (daemon.AGENT_CONFIG_FILE_MAX_AGE_SECONDS + 60)
+        os.utime(handle.name, (old_time, old_time))
+        try:
+            self.runtime._sweep_stale_agent_config_files()
+            self.assertTrue(os.path.isfile(handle.name))
+        finally:
+            os.remove(handle.name)
 
 
 if __name__ == '__main__':

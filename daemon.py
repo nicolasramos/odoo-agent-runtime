@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import glob
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from urllib.parse import urlencode, urlparse
@@ -30,6 +32,11 @@ logger = logging.getLogger('odoo-agent-runtime')
 
 DEFAULT_TIMEOUT_SECONDS = 600
 ODOO_SESSION_COOKIE = 'session_id'
+# {agent_config_file}: prefix shared by _write_agent_config_file (to name
+# each one) and _sweep_stale_agent_config_files (to find leftovers from a
+# daemon killed before its own finally block could delete one).
+AGENT_CONFIG_FILE_PREFIX = 'odoo-agent-config-'
+AGENT_CONFIG_FILE_MAX_AGE_SECONDS = 3600
 
 
 def get_hostname():
@@ -365,7 +372,18 @@ class OdooAgentRuntime:
             self.complete_task(task_id, 'failed', error=str(e))
 
     def _extract_agent_config(self, task):
-        """Return Odoo agent config with legacy task fields as fallback."""
+        """Return Odoo agent config with legacy task fields as fallback.
+
+        ``agent`` itself is included untouched under its own key: Odoo's
+        ``odoo.agent.to_runtime_config()`` carries more than the handful of
+        fields picked out below (for instance ``workspace_enabled``, added by
+        odoo_agent_runtime_profile, or ``repositories``/``social_networks``,
+        added by other installed modules) -- fields this method has no way to
+        anticipate, since any module can extend that payload. A CLI that only
+        reads the named keys below sees no difference; one that reads
+        ``{agent_config_file}`` (see _write_agent_config_file) gets the whole
+        thing.
+        """
         agent = task.get('agent') if isinstance(task.get('agent'), dict) else {}
         return {
             'name': _first_present(agent.get('name'), task.get('agent_name')),
@@ -376,6 +394,7 @@ class OdooAgentRuntime:
             'instructions': _first_present(agent.get('instructions'), task.get('agent_instructions')),
             'skills': _first_present(agent.get('skills'), task.get('skills')),
             'mcp_servers': _first_present(agent.get('mcp_servers'), task.get('mcp_servers')),
+            'agent': agent,
         }
 
     def _build_instruction(self, task_name, task_prompt, agent_config, conversation=None, source='task'):
@@ -427,26 +446,91 @@ class OdooAgentRuntime:
             rendered.append(token)
         return rendered
 
+    def _write_agent_config_file(self, agent_config):
+        """Write *agent_config* as JSON to a fresh temp file, return its path.
+
+        ``agent_config`` already carries the structured data a CLI needs
+        (instructions, ``skills`` in Odoo's own order, ``mcp_servers`` --
+        which, depending on how the agent's MCP servers are configured in
+        Odoo, may carry a secret in their own ``environment``) before
+        ``_build_instruction`` flattens it into one text block below. A CLI
+        that wants the structure instead of the flattened text reads this file
+        rather than re-parsing the instruction string. The caller
+        (``_run_agent_cli``) is responsible for deleting it once the command
+        has finished, success or failure.
+
+        ``NamedTemporaryFile`` opens through ``mkstemp``, which creates the
+        file ``0600`` (owner read/write only) regardless of umask, and with
+        an unpredictable name -- no other local user, and nothing guessing
+        the path, can read it while it exists.
+        """
+        handle = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.json', prefix=AGENT_CONFIG_FILE_PREFIX, delete=False,
+        )
+        try:
+            json.dump(agent_config, handle)
+        except Exception:
+            handle.close()
+            os.remove(handle.name)
+            raise
+        else:
+            handle.close()
+        return handle.name
+
+    def _sweep_stale_agent_config_files(self, max_age_seconds=AGENT_CONFIG_FILE_MAX_AGE_SECONDS):
+        """Remove leftover agent-config temp files from a previous, killed run.
+
+        ``_run_agent_cli`` always deletes its own file in a ``finally`` block,
+        but a daemon killed with SIGKILL between writing one and reaching that
+        ``finally`` has no chance to run it -- called once at startup
+        (``run()``) so such files do not accumulate across restarts.
+        """
+        pattern = os.path.join(tempfile.gettempdir(), f'{AGENT_CONFIG_FILE_PREFIX}*.json')
+        now = time.time()
+        for path in glob.glob(pattern):
+            try:
+                if now - os.path.getmtime(path) > max_age_seconds:
+                    os.remove(path)
+                    logger.info('Removed stale agent config file from a previous run: %s', path)
+            except OSError as exc:
+                logger.debug('Could not sweep stale agent config file %s: %s', path, exc)
+
     def _resolve_command(self, agent_config, instruction, task_name, task_id):
-        """Resolve configured command first, then legacy engine/name fallbacks."""
+        """Resolve configured command first, then legacy engine/name fallbacks.
+
+        Returns ``(cmd, config_file_path)``: *cmd* is the argv list (or
+        ``None`` if nothing could be resolved), *config_file_path* is the path
+        written by ``_write_agent_config_file`` when ``cli_command`` uses
+        ``{agent_config_file}``, or ``None`` when it does not -- the caller
+        only needs to clean up a file that was actually created.
+        """
         cli_command = agent_config.get('cli_command')
         model = agent_config.get('model') or ''
         engine = (agent_config.get('engine') or '').lower()
         agent_name = agent_config.get('name') or 'unknown'
 
-        template_values = {
-            '{instruction}': instruction,
-            '{task_name}': task_name,
-            '{task_id}': str(task_id or ''),
-            '{model}': model,
-        }
-
         if cli_command:
+            # Split first: a malformed cli_command (unbalanced quotes) makes
+            # shlex.split raise before anything has touched disk, so there is
+            # never a config file to clean up for a command that was never
+            # going to run anyway.
             tokens = self._split_cli_command(cli_command)
+
+            config_file_path = None
+            if '{agent_config_file}' in cli_command:
+                config_file_path = self._write_agent_config_file(agent_config)
+
+            template_values = {
+                '{instruction}': instruction,
+                '{task_name}': task_name,
+                '{task_id}': str(task_id or ''),
+                '{model}': model,
+                '{agent_config_file}': config_file_path or '',
+            }
             cmd = self._render_cli_tokens(tokens, template_values)
             if '{instruction}' not in cli_command and '{task_name}' not in cli_command:
                 cmd.append(instruction)
-            return cmd
+            return cmd, config_file_path
 
         cli_map = {
             'hermes': ['hermes', 'run', '--task', task_name, '--context', instruction],
@@ -461,74 +545,88 @@ class OdooAgentRuntime:
                 break
 
         if not legacy_key:
-            return None
+            return None, None
 
         cmd = list(cli_map[legacy_key])
         if model and legacy_key in {'opencode', 'openclaw'}:
             cmd.extend(['--model', model])
-        return cmd
+        return cmd, None
 
     def _run_agent_cli(self, agent_config, instruction, task_name, task_id=None):
         """Run the agent CLI and return success/error state."""
-        cmd = self._resolve_command(agent_config, instruction, task_name, task_id)
         agent_name = agent_config.get('name') or 'unknown'
         timeout = int(agent_config.get('timeout_seconds') or DEFAULT_TIMEOUT_SECONDS)
 
-        if not cmd:
-            msg = f'No CLI command configured for agent {agent_name}'
-            logger.error(msg)
-            if task_id:
-                self.send_log(task_id, 'error', msg)
-            return {'success': False, 'error': msg}
-
-        executable = cmd[0]
-        if not shutil.which(executable):
-            msg = f'CLI not found: {executable}'
-            logger.error(msg)
-            if task_id:
-                self.send_log(task_id, 'error', msg, command=' '.join(cmd), exit_code=127)
-            return {'success': False, 'error': msg}
-
+        # Resolved inside the try/finally, not before it: should anything here
+        # ever raise after a config file was already written, config_file_path
+        # is still in scope and the finally below still cleans it up.
+        config_file_path = None
         try:
-            logger.info(f'Running: {" ".join(cmd)}')
-            if task_id:
-                self.send_log(task_id, 'info', f'Running: {" ".join(cmd)}', command=' '.join(cmd))
+            cmd, config_file_path = self._resolve_command(agent_config, instruction, task_name, task_id)
+            if not cmd:
+                msg = f'No CLI command configured for agent {agent_name}'
+                logger.error(msg)
+                if task_id:
+                    self.send_log(task_id, 'error', msg)
+                return {'success': False, 'error': msg}
 
-            process = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
+            executable = cmd[0]
+            if not shutil.which(executable):
+                msg = f'CLI not found: {executable}'
+                logger.error(msg)
+                if task_id:
+                    self.send_log(task_id, 'error', msg, command=' '.join(cmd), exit_code=127)
+                return {'success': False, 'error': msg}
 
-            stdout_text = process.stdout.rstrip()
-            stderr_text = process.stderr.rstrip()
+            try:
+                logger.info(f'Running: {" ".join(cmd)}')
+                if task_id:
+                    self.send_log(task_id, 'info', f'Running: {" ".join(cmd)}', command=' '.join(cmd))
 
-            if stdout_text and task_id:
-                for line in stdout_text.splitlines():
-                    self.send_log(task_id, 'info', line)
-            if stderr_text and task_id:
-                for line in stderr_text.splitlines():
-                    level = 'warn' if 'warn' in line.lower() else 'error'
-                    self.send_log(task_id, level, line)
+                process = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
 
-            if task_id:
-                level = 'info' if process.returncode == 0 else 'error'
-                self.send_log(task_id, level, f'Exit code: {process.returncode}', exit_code=process.returncode)
+                stdout_text = process.stdout.rstrip()
+                stderr_text = process.stderr.rstrip()
 
-            if process.returncode == 0:
-                return {'success': True, 'output': stdout_text}
-            return {'success': False, 'error': stderr_text or f'Exit code: {process.returncode}'}
+                if stdout_text and task_id:
+                    for line in stdout_text.splitlines():
+                        self.send_log(task_id, 'info', line)
+                if stderr_text and task_id:
+                    for line in stderr_text.splitlines():
+                        level = 'warn' if 'warn' in line.lower() else 'error'
+                        self.send_log(task_id, level, line)
 
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': f'Task timed out after {timeout} seconds'}
+                if task_id:
+                    level = 'info' if process.returncode == 0 else 'error'
+                    self.send_log(task_id, level, f'Exit code: {process.returncode}', exit_code=process.returncode)
+
+                if process.returncode == 0:
+                    return {'success': True, 'output': stdout_text}
+                return {'success': False, 'error': stderr_text or f'Exit code: {process.returncode}'}
+
+            except subprocess.TimeoutExpired:
+                return {'success': False, 'error': f'Task timed out after {timeout} seconds'}
+        finally:
+            # Written fresh for this one execution (_write_agent_config_file):
+            # nothing it carries should outlive the command that read it.
+            if config_file_path:
+                try:
+                    os.remove(config_file_path)
+                except OSError:
+                    logger.debug('Could not remove agent config file %s', config_file_path, exc_info=True)
 
     def run(self):
         """Main loop: heartbeat + poll + execute."""
         logger.info(f'Starting Odoo Agent Runtime: {self.name}')
         logger.info(f'Connecting to: {self.odoo_url}')
+        self._sweep_stale_agent_config_files()
 
         if not self._bootstrap_database_session():
             logger.error(

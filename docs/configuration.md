@@ -81,6 +81,7 @@ Supported placeholders:
 | `{task_name}` | Execution name. |
 | `{task_id}` | Execution ID. |
 | `{model}` | Agent model. |
+| `{agent_config_file}` | Path to a temp JSON file holding the structured agent config -- instructions, ordered skills, MCP servers, and, under its own `agent` key, the untouched `agent` payload (so any field added by an Odoo module, e.g. `workspace_enabled`, is available too). For a CLI that wants the structure instead of parsing `{instruction}`. Only written when the command references it; removed once the command finishes. |
 
 Example:
 
