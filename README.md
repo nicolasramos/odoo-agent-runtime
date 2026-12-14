@@ -109,6 +109,7 @@ Odoo sends each agent's `cli_command`. The runtime replaces these placeholders:
 | `{task_name}` | Execution name. |
 | `{task_id}` | Execution ID. |
 | `{model}` | Agent model value, when configured. |
+| `{agent_config_file}` | Path to a temp JSON file holding the structured agent config -- instructions, ordered skills, MCP servers, and, under its own `agent` key, the untouched `agent` payload (so any field added by an Odoo module, e.g. `workspace_enabled`, is available too). For a CLI that wants the structure instead of parsing `{instruction}`. Only written when the command references it; removed once the command finishes. |
 
 If a command does not include `{instruction}` or `{task_name}`, the runtime appends the instruction as the final argument.
 
