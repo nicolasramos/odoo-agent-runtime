@@ -326,6 +326,7 @@ class OdooAgentRuntime:
         agent_config = self._extract_agent_config(task)
         agent_name = agent_config.get('name') or task.get('agent_name') or 'unknown'
         conversation = task.get('conversation') if isinstance(task.get('conversation'), list) else []
+        record = task.get('record') if isinstance(task.get('record'), dict) else {}
 
         logger.info(f'Starting task {task_id}: {task_name} (agent: {agent_name})')
         self.send_log(task_id, 'info', f'Starting task: {task_name}', command='init')
@@ -342,6 +343,7 @@ class OdooAgentRuntime:
                 agent_config,
                 conversation=conversation,
                 source=task_source,
+                record=record,
             )
             self.send_log(task_id, 'info', f'Agent: {agent_name}', command='agent')
             self.send_log(task_id, 'info', f'Instruction prepared ({len(instruction)} chars)')
@@ -378,7 +380,7 @@ class OdooAgentRuntime:
             'mcp_servers': _first_present(agent.get('mcp_servers'), task.get('mcp_servers')),
         }
 
-    def _build_instruction(self, task_name, task_prompt, agent_config, conversation=None, source='task'):
+    def _build_instruction(self, task_name, task_prompt, agent_config, conversation=None, source='task', record=None):
         """Build the instruction sent to the external CLI."""
         if source == 'chat':
             sections = []
@@ -388,6 +390,8 @@ class OdooAgentRuntime:
             sections = [f'Task:\n{task_name}']
             if task_prompt:
                 sections.append(f'Prompt:\n{task_prompt}')
+        if record and record.get('id') is not None:
+            sections.append(f'Record:\n{self._format_record(record)}')
         if conversation:
             sections.append(f'Conversation:\n{self._format_conversation(conversation)}')
         if agent_config.get('instructions'):
@@ -397,6 +401,21 @@ class OdooAgentRuntime:
         if agent_config.get('mcp_servers'):
             sections.append(f'MCP servers:\n{self._format_config_value(agent_config["mcp_servers"])}')
         return '\n\n'.join(sections)
+
+    def _format_record(self, record):
+        """One line identifying the record the agent is working on.
+
+        Odoo already computes and sends this (``to_runtime_payload()``'s
+        ``record`` key: id, model, url, ...) but nothing previously read it
+        here -- an agent whose own tools need the id of its own task (to
+        call them on itself rather than guess, or wrongly ask for it) had no
+        way to learn it.
+        """
+        model = record.get('model') or 'record'
+        line = f'{model} #{record["id"]}'
+        if record.get('url'):
+            line += f' ({record["url"]})'
+        return line
 
     def _format_config_value(self, value):
         if isinstance(value, str):

@@ -292,6 +292,66 @@ class DatabaseBootstrapTests(unittest.TestCase):
         runtime.session.request.assert_called_once()
 
 
+class BuildInstructionRecordTests(unittest.TestCase):
+    def make_runtime(self):
+        return OdooAgentRuntime(
+            odoo_url='https://odoo.example.com',
+            api_key='runtime-secret',
+            name='test-runtime',
+        )
+
+    def test_record_with_id_and_url_is_included(self):
+        runtime = self.make_runtime()
+
+        instruction = runtime._build_instruction(
+            'My task', 'Do the work', {},
+            record={'id': 123, 'model': 'project.task', 'url': 'https://odoo.example.com/odoo/tasks/123'},
+        )
+
+        self.assertIn('Record:', instruction)
+        self.assertIn('project.task #123', instruction)
+        self.assertIn('https://odoo.example.com/odoo/tasks/123', instruction)
+
+    def test_record_without_url_still_includes_the_id(self):
+        runtime = self.make_runtime()
+
+        instruction = runtime._build_instruction(
+            'My task', 'Do the work', {},
+            record={'id': 123, 'model': 'project.task'},
+        )
+
+        self.assertIn('project.task #123', instruction)
+
+    def test_record_with_id_zero_is_still_included(self):
+        # id=0 is falsy but a legitimate id: the check is `is not None`, not
+        # truthiness, specifically so this case isn't silently dropped.
+        runtime = self.make_runtime()
+
+        instruction = runtime._build_instruction(
+            'My task', 'Do the work', {},
+            record={'id': 0, 'model': 'project.task'},
+        )
+
+        self.assertIn('project.task #0', instruction)
+
+    def test_missing_record_omits_the_section(self):
+        runtime = self.make_runtime()
+
+        instruction = runtime._build_instruction('My task', 'Do the work', {}, record={})
+
+        self.assertNotIn('Record:', instruction)
+
+    def test_record_is_included_for_chat_source_too(self):
+        runtime = self.make_runtime()
+
+        instruction = runtime._build_instruction(
+            'My task', 'Hello', {}, source='chat',
+            record={'id': 7, 'model': 'project.task'},
+        )
+
+        self.assertIn('project.task #7', instruction)
+
+
 class DotenvTests(unittest.TestCase):
     def test_runtime_dotenv_keeps_dollar_expressions_literal(self):
         old_value = os.environ.pop('RUNTIME_SECRET', None)
