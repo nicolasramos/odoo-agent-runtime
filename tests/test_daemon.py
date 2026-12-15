@@ -292,6 +292,47 @@ class DatabaseBootstrapTests(unittest.TestCase):
         runtime.session.request.assert_called_once()
 
 
+class AgentCliLogLinesTests(unittest.TestCase):
+    def make_runtime(self):
+        runtime = OdooAgentRuntime(
+            odoo_url='https://odoo.example.com',
+            api_key='runtime-secret',
+            name='test-runtime',
+        )
+        runtime.send_log = MagicMock(return_value=True)
+        return runtime
+
+    def run_cli(self, runtime, stdout='', stderr='', returncode=0):
+        with unittest.mock.patch('daemon.shutil.which', return_value='/usr/bin/true'):
+            with unittest.mock.patch('daemon.subprocess.run') as run_mock:
+                run_mock.return_value = MagicMock(
+                    stdout=stdout, stderr=stderr, returncode=returncode,
+                )
+                return runtime._run_agent_cli(
+                    {'name': 'test-agent', 'cli_command': 'true {instruction}'},
+                    'do it', 'Task name', task_id=42,
+                )
+
+    def test_blank_lines_in_stdout_are_not_logged(self):
+        runtime = self.make_runtime()
+
+        self.run_cli(runtime, stdout='First line\n\nSecond line\n')
+
+        logged_messages = [call.args[2] for call in runtime.send_log.call_args_list]
+        self.assertIn('First line', logged_messages)
+        self.assertIn('Second line', logged_messages)
+        self.assertNotIn('', logged_messages)
+
+    def test_blank_lines_in_stderr_are_not_logged(self):
+        runtime = self.make_runtime()
+
+        self.run_cli(runtime, stderr='\nAn error\n\n', returncode=1)
+
+        logged_messages = [call.args[2] for call in runtime.send_log.call_args_list]
+        self.assertIn('An error', logged_messages)
+        self.assertNotIn('', logged_messages)
+
+
 class DotenvTests(unittest.TestCase):
     def test_runtime_dotenv_keeps_dollar_expressions_literal(self):
         old_value = os.environ.pop('RUNTIME_SECRET', None)

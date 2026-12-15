@@ -508,11 +508,13 @@ class OdooAgentRuntime:
 
             if stdout_text and task_id:
                 for line in stdout_text.splitlines():
-                    self.send_log(task_id, 'info', line)
+                    if line.strip():
+                        self.send_log(task_id, 'info', line)
             if stderr_text and task_id:
                 for line in stderr_text.splitlines():
-                    level = 'warn' if 'warn' in line.lower() else 'error'
-                    self.send_log(task_id, level, line)
+                    if line.strip():
+                        level = 'warn' if 'warn' in line.lower() else 'error'
+                        self.send_log(task_id, level, line)
 
             if task_id:
                 level = 'info' if process.returncode == 0 else 'error'
