@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from http.cookiejar import Cookie
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import requests
 
@@ -290,6 +290,64 @@ class DatabaseBootstrapTests(unittest.TestCase):
 
         runtime.bootstrap_session.get.assert_not_called()
         runtime.session.request.assert_called_once()
+
+
+class RunConnectionRetryTests(unittest.TestCase):
+    """Odoo being unreachable when the container first starts must never be
+    fatal: found live, a daemon that exited on the very first failed
+    heartbeat relied entirely on Restart=always, which systemd eventually
+    rate-limits into a permanently failed unit -- even once Odoo came back.
+    """
+
+    def make_runtime(self):
+        return OdooAgentRuntime(
+            odoo_url='https://odoo.example.com',
+            api_key='runtime-secret',
+            name='test-runtime',
+            poll_interval=1,
+        )
+
+    def test_retries_heartbeat_until_odoo_is_reachable(self):
+        runtime = self.make_runtime()
+        runtime._bootstrap_database_session = MagicMock(return_value=True)
+        runtime.send_heartbeat = MagicMock(side_effect=[None, None, True, True])
+        runtime.poll_tasks = MagicMock(return_value=[])
+
+        with patch('daemon.time.sleep', side_effect=[None, None, KeyboardInterrupt]):
+            result = runtime.run()
+
+        self.assertTrue(result)
+        self.assertEqual(runtime.send_heartbeat.call_count, 4)
+
+    def test_retries_bootstrap_on_a_transient_failure(self):
+        runtime = self.make_runtime()
+        runtime._bootstrap_database_session = MagicMock(side_effect=[False, False, True])
+        runtime.send_heartbeat = MagicMock(return_value=True)
+        runtime.poll_tasks = MagicMock(return_value=[])
+
+        with patch('daemon.time.sleep', side_effect=[None, None, KeyboardInterrupt]):
+            result = runtime.run()
+
+        self.assertTrue(result)
+        self.assertEqual(runtime._bootstrap_database_session.call_count, 3)
+
+    def test_does_not_retry_a_real_bootstrap_misconfiguration(self):
+        runtime = self.make_runtime()
+
+        def fail_bootstrap():
+            runtime._database_bootstrap_failed = True
+            return False
+
+        runtime._bootstrap_database_session = MagicMock(side_effect=fail_bootstrap)
+        runtime.send_heartbeat = MagicMock()
+
+        with patch('daemon.time.sleep') as sleep_mock:
+            result = runtime.run()
+
+        self.assertFalse(result)
+        runtime._bootstrap_database_session.assert_called_once()
+        runtime.send_heartbeat.assert_not_called()
+        sleep_mock.assert_not_called()
 
 
 class DotenvTests(unittest.TestCase):

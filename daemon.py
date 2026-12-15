@@ -526,20 +526,40 @@ class OdooAgentRuntime:
             return {'success': False, 'error': f'Task timed out after {timeout} seconds'}
 
     def run(self):
-        """Main loop: heartbeat + poll + execute."""
+        """Main loop: heartbeat + poll + execute.
+
+        Never exits just because Odoo is not reachable yet at startup: the
+        poll loop below already tolerates a connection failure on any later
+        iteration (poll_tasks() returns [] on one, send_heartbeat() logs and
+        moves on) -- the very first attempt gets the same treatment instead
+        of being fatal. A container started before Odoo is up would
+        otherwise exit immediately and rely entirely on Restart=always,
+        which systemd eventually rate-limits into a permanently failed
+        unit -- found live, after Odoo came back up and the unit never did.
+
+        The one failure that still does not retry: _bootstrap_database_session()
+        setting _database_bootstrap_failed (a real ODOO_DATABASE
+        misconfiguration -- wrong name, cross-origin redirect, no session
+        cookie), which retrying can never fix.
+        """
         logger.info(f'Starting Odoo Agent Runtime: {self.name}')
         logger.info(f'Connecting to: {self.odoo_url}')
 
-        if not self._bootstrap_database_session():
-            logger.error(
-                'Cannot start runtime because ODOO_DATABASE bootstrap failed. '
-                'Verify the database name and Odoo access; this is not an API key error.'
-            )
-            return False
+        while not self._bootstrap_database_session():
+            if self._database_bootstrap_failed:
+                logger.error(
+                    'Cannot start runtime because ODOO_DATABASE bootstrap failed. '
+                    'Verify the database name and Odoo access; this is not an API key error.'
+                )
+                return False
+            logger.warning(f'Could not reach Odoo yet; retrying in {self.poll_interval}s...')
+            time.sleep(self.poll_interval)
 
-        if not self.send_heartbeat():
-            logger.error('Failed to connect to Odoo. Check URL and API key.')
-            return False
+        while not self.send_heartbeat():
+            logger.warning(
+                f'Failed to connect to Odoo (check URL and API key); retrying in {self.poll_interval}s...'
+            )
+            time.sleep(self.poll_interval)
 
         logger.info('Connected to Odoo. Starting poll loop...')
 
